@@ -10,6 +10,9 @@ import {
   Building2,
   Calendar,
   CheckCircle2,
+  Database,
+  Trash2,
+  Loader2,
 } from 'lucide-react';
 import { ActiveTab, UniversityDataset } from '../types/libant';
 import { BOTTLENECK_META } from '../utils/antEngine';
@@ -20,11 +23,14 @@ interface HeaderProps {
   selectedYear: number;
   activeTab: ActiveTab;
   hasApiKey: boolean;
+  firebaseStatus: 'idle' | 'syncing' | 'connected' | 'error';
+  firebaseMessage?: string;
   onSelectDataset: (datasetId: string) => void;
   onSelectYear: (year: number) => void;
   onSelectTab: (tab: ActiveTab) => void;
   onOpenUploadModal: () => void;
   onOpenApiModal: () => void;
+  onDeleteDataset: (datasetId: string) => void;
 }
 
 /** 5개 메인 탭 메타데이터 */
@@ -77,11 +83,14 @@ export const Header: React.FC<HeaderProps> = ({
   selectedYear,
   activeTab,
   hasApiKey,
+  firebaseStatus,
+  firebaseMessage,
   onSelectDataset,
   onSelectYear,
   onSelectTab,
   onOpenUploadModal,
   onOpenApiModal,
+  onDeleteDataset,
 }) => {
   const bottleneckMeta = BOTTLENECK_META[activeDataset.primaryBottleneck];
 
@@ -180,8 +189,45 @@ export const Header: React.FC<HeaderProps> = ({
             </span>
             <span className="text-slate-400">|</span>
             <span className="text-slate-600">{activeDataset.universityType}</span>
+            {activeDataset.source !== 'demo' && (
+              <button
+                type="button"
+                onClick={() => onDeleteDataset(activeDataset.id)}
+                title="저장된 대학 데이터 삭제"
+                className="inline-flex items-center gap-1 rounded-md border border-red-200 bg-white px-2 py-0.5 text-[11px] font-semibold text-red-600 transition hover:bg-red-50"
+              >
+                <Trash2 className="h-3 w-3" />
+                <span>삭제</span>
+              </button>
+            )}
           </div>
           <div className="flex flex-wrap items-center gap-2">
+            {/* Firebase Firestore 동기화 상태 배지 */}
+            <span
+              title={firebaseMessage || 'Firebase Firestore 연동 상태'}
+              className={`inline-flex items-center gap-1 rounded-full border px-2.5 py-0.5 text-[11px] font-semibold ${
+                firebaseStatus === 'connected'
+                  ? 'border-emerald-200 bg-emerald-50 text-emerald-700'
+                  : firebaseStatus === 'syncing'
+                  ? 'border-blue-200 bg-blue-50 text-[#1E3A8A]'
+                  : firebaseStatus === 'error'
+                  ? 'border-amber-200 bg-amber-50 text-amber-800'
+                  : 'border-slate-200 bg-white text-slate-500'
+              }`}
+            >
+              {firebaseStatus === 'syncing' ? (
+                <Loader2 className="h-3 w-3 animate-spin" />
+              ) : (
+                <Database className="h-3 w-3" />
+              )}
+              <span>
+                {firebaseStatus === 'connected' && 'Firestore 연결됨'}
+                {firebaseStatus === 'syncing' && 'DB 동기화 중'}
+                {firebaseStatus === 'error' && 'Firestore 확인 필요'}
+                {firebaseStatus === 'idle' && '로컬 모드'}
+              </span>
+            </span>
+            <span className="text-slate-300">|</span>
             <span className="text-slate-500">자동 판별 핵심 병목:</span>
             <span
               className={`inline-flex items-center rounded-full border px-2.5 py-0.5 text-xs font-semibold ${bottleneckMeta.badgeColor}`}

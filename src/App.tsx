@@ -10,6 +10,12 @@ import {
   computeSimulationOutput,
 } from './utils/antEngine';
 import { GEMINI_API_KEY_STORAGE } from './utils/pdfGeminiService';
+import { isFirebaseConfigured } from './lib/firebase';
+import {
+  deleteUniversityFromFirestore,
+  fetchSavedUniversities,
+  saveUniversityToFirestore,
+} from './utils/firestoreService';
 import { Header } from './components/Header';
 import { ApiKeyModal } from './components/ApiKeyModal';
 import { UploadDataModal } from './components/UploadDataModal';
@@ -21,7 +27,7 @@ import { ResourceSimulatorTab } from './components/tabs/ResourceSimulatorTab';
 
 /**
  * LibANT 메인 애플리케이션 루트 컴포넌트
- * - 다중 대학 데이터셋(데모 유형 A/B + 업로드 PDF + 수치 직접 입력) 관리
+ * - 다중 대학 데이터셋(데모 유형 A/B + Firestore 저장 대학 + 업로드 PDF + 수치 직접 입력) 관리
  * - 핵심 병목 유형에 따라 시뮬레이터 모드, 1페이지 보고서, 반박 스크립트를 동적으로 동기화
  */
 export const App: React.FC = () => {
@@ -33,6 +39,12 @@ export const App: React.FC = () => {
     DEMO_UNIVERSITIES[0].reports[DEMO_UNIVERSITIES[0].reports.length - 1].year
   );
   const [activeTab, setActiveTab] = useState<ActiveTab>('network');
+
+  // Firebase Firestore 동기화 상태
+  const [firebaseStatus, setFirebaseStatus] = useState<
+    'idle' | 'syncing' | 'connected' | 'error'
+  >(isFirebaseConfigured ? 'syncing' : 'idle');
+  const [firebaseMessage, setFirebaseMessage] = useState<string>('');
 
   // 모달 및 API 키 상태
   const [isUploadModalOpen, setIsUploadModalOpen] = useState(false);
@@ -53,6 +65,44 @@ export const App: React.FC = () => {
     usageProgramBoost: 50,
     facilityExtraInvestmentMillion: 400,
   });
+
+  // 초기 진입 시 Firestore에서 저장된 대학 목록 불러오기
+  useEffect(() => {
+    if (!isFirebaseConfigured) {
+      setFirebaseStatus('idle');
+      return;
+    }
+
+    let isMounted = true;
+    const loadFromFirestore = async () => {
+      setFirebaseStatus('syncing');
+      try {
+        const saved = await fetchSavedUniversities();
+        if (!isMounted) return;
+        if (saved.length > 0) {
+          setDatasets([...saved, ...DEMO_UNIVERSITIES]);
+          setActiveDatasetId(saved[0].id);
+        }
+        setFirebaseStatus('connected');
+        setFirebaseMessage(
+          `Firestore 연결 정상 (저장된 대학 ${saved.length}건)`
+        );
+      } catch (error) {
+        if (!isMounted) return;
+        setFirebaseStatus('error');
+        setFirebaseMessage(
+          error instanceof Error
+            ? `Firestore 연결 오류: ${error.message}`
+            : 'Firestore 데이터베이스 생성 및 보안 규칙을 확인해 주세요.'
+        );
+      }
+    };
+
+    loadFromFirestore();
+    return () => {
+      isMounted = false;
+    };
+  }, []);
 
   const activeDataset = useMemo(
     () => datasets.find((d) => d.id === activeDatasetId) ?? datasets[0],
@@ -94,14 +144,64 @@ export const App: React.FC = () => {
     [currentReport.metrics, simulatorConfig]
   );
 
-  /** PDF 분석 또는 수치 직접 입력으로 새 대학 데이터셋이 생성되었을 때 등록 및 즉시 전환 */
-  const handleDatasetCreated = (newDataset: UniversityDataset) => {
+  /**
+   * PDF 분석 또는 수치 직접 입력으로 새 대학 데이터셋이 생성되었을 때
+   * 로컬 상태에 즉시 반영하고 Firestore에도 자동 저장합니다.
+   */
+  const handleDatasetCreated = async (newDataset: UniversityDataset) => {
     setDatasets((prev) => [newDataset, ...prev]);
     setActiveDatasetId(newDataset.id);
     const latestYear =
       newDataset.reports[newDataset.reports.length - 1]?.year ?? 2023;
     setSelectedYear(latestYear);
     setActiveTab('network');
+
+    if (isFirebaseConfigured) {
+      setFirebaseStatus('syncing');
+      try {
+        await saveUniversityToFirestore(newDataset);
+        setFirebaseStatus('connected');
+        setFirebaseMessage(`"${newDataset.universityName}" Firestore 저장 완료`);
+      } catch (error) {
+        setFirebaseStatus('error');
+        setFirebaseMessage(
+          error instanceof Error
+            ? `Firestore 저장 실패: ${error.message}`
+            : 'Firestore 저장 중 오류가 발생했습니다.'
+        );
+      }
+    }
+  };
+
+  /** 사용자가 저장한 대학 데이터셋을 Firestore 및 목록에서 삭제 */
+  const handleDeleteDataset = async (datasetId: string) => {
+    const target = datasets.find((d) => d.id === datasetId);
+    if (!target || target.source === 'demo') return;
+
+    const confirmed = window.confirm(
+      `"${target.universityName}" 데이터를 삭제하시겠습니까?`
+    );
+    if (!confirmed) return;
+
+    const remaining = datasets.filter((d) => d.id !== datasetId);
+    setDatasets(remaining);
+    setActiveDatasetId(remaining[0]?.id ?? DEMO_UNIVERSITIES[0].id);
+
+    if (isFirebaseConfigured) {
+      setFirebaseStatus('syncing');
+      try {
+        await deleteUniversityFromFirestore(datasetId);
+        setFirebaseStatus('connected');
+        setFirebaseMessage(`"${target.universityName}" 삭제 완료`);
+      } catch (error) {
+        setFirebaseStatus('error');
+        setFirebaseMessage(
+          error instanceof Error
+            ? `Firestore 삭제 실패: ${error.message}`
+            : 'Firestore 삭제 중 오류가 발생했습니다.'
+        );
+      }
+    }
   };
 
   return (
@@ -113,11 +213,14 @@ export const App: React.FC = () => {
         selectedYear={currentReport.year}
         activeTab={activeTab}
         hasApiKey={Boolean(apiKey.trim())}
+        firebaseStatus={firebaseStatus}
+        firebaseMessage={firebaseMessage}
         onSelectDataset={setActiveDatasetId}
         onSelectYear={setSelectedYear}
         onSelectTab={setActiveTab}
         onOpenUploadModal={() => setIsUploadModalOpen(true)}
         onOpenApiModal={() => setIsApiModalOpen(true)}
+        onDeleteDataset={handleDeleteDataset}
       />
 
       {/* 메인 컨텐츠 컨테이너 */}

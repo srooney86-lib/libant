@@ -119,6 +119,7 @@ export const UploadDataModal: React.FC<UploadDataModalProps> = ({
         extractedFiles,
         apiKey,
         customUnivName: pdfUnivName,
+        onProgress: (msg) => setProgressText(msg),
       });
 
       onDatasetCreated(dataset);

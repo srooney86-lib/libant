@@ -70,8 +70,9 @@ export async function analyzePdfReportsWithGemini(params: {
   extractedFiles: Array<{ fileName: string; text: string }>;
   apiKey: string;
   customUnivName?: string;
+  onProgress?: (message: string) => void;
 }): Promise<UniversityDataset> {
-  const { extractedFiles, apiKey, customUnivName } = params;
+  const { extractedFiles, apiKey, customUnivName, onProgress } = params;
 
   if (!apiKey.trim()) {
     throw new Error(
@@ -158,42 +159,132 @@ export async function analyzePdfReportsWithGemini(params: {
   ]
 }`;
 
-  const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=${encodeURIComponent(
-    apiKey.trim()
-  )}`;
-
-  const response = await fetch(endpoint, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({
-      contents: [
-        {
-          role: 'user',
-          parts: [
-            {
-              text: `${systemPrompt}\n\n${
-                customUnivName ? `[사용자 지정 대학명]: ${customUnivName}\n\n` : ''
-              }[업로드된 대학도서관 평가 보고서 원문]\n${combinedSource}`,
-            },
-          ],
-        },
-      ],
-      generationConfig: {
-        responseMimeType: 'application/json',
-        temperature: 0.25,
+  const requestPayload = JSON.stringify({
+    contents: [
+      {
+        role: 'user',
+        parts: [
+          {
+            text: `${systemPrompt}\n\n${
+              customUnivName ? `[사용자 지정 대학명]: ${customUnivName}\n\n` : ''
+            }[업로드된 대학도서관 평가 보고서 원문]\n${combinedSource}`,
+          },
+        ],
       },
-    }),
+    ],
+    generationConfig: {
+      responseMimeType: 'application/json',
+      temperature: 0.25,
+    },
   });
 
-  if (!response.ok) {
-    const errBody = await response.text().catch(() => '');
-    if (response.status === 400 || response.status === 403) {
+  // 1) 현재 API 키에서 실제로 사용 가능한 최신 Gemini 모델 목록을 우선 조회 (404 모델 종료 방지)
+  let dynamicModels: string[] = [];
+  try {
+    const listRes = await fetch(
+      `https://generativelanguage.googleapis.com/v1beta/models?key=${encodeURIComponent(
+        apiKey.trim()
+      )}`
+    );
+    if (listRes.ok) {
+      const listJson = (await listRes.json()) as {
+        models?: Array<{
+          name?: string;
+          supportedGenerationMethods?: string[];
+        }>;
+      };
+      const usable = (listJson.models ?? [])
+        .filter(
+          (m) =>
+            m.name &&
+            m.supportedGenerationMethods?.includes('generateContent') &&
+            m.name.includes('gemini') &&
+            !m.name.includes('embedding') &&
+            !m.name.includes('tts') &&
+            !m.name.includes('image')
+        )
+        .map((m) => (m.name ?? '').replace(/^models\//, ''));
+
+      // flash 계열 최신 버전 우선 정렬
+      dynamicModels = usable
+        .filter((n) => n.includes('flash'))
+        .sort((a, b) => b.localeCompare(a))
+        .slice(0, 4);
+    }
+  } catch {
+    // 모델 목록 조회 실패 시 기본 후보 목록 사용
+  }
+
+  // API가 직접 안내한 최신 모델(gemini-3.8-flash, gemini-3.5-flash-lite) + 동적 조회 모델 결합
+  const candidateModels = Array.from(
+    new Set([
+      ...dynamicModels,
+      'gemini-3.8-flash',
+      'gemini-3.5-flash-lite',
+      'gemini-2.5-flash',
+    ])
+  );
+
+  let response: Response | null = null;
+  let lastErrorText = '';
+  let lastStatus = 0;
+
+  for (let attempt = 0; attempt < candidateModels.length; attempt += 1) {
+    const modelName = candidateModels[attempt];
+    if (attempt > 0) {
+      const waitMs = lastStatus === 404 ? 200 : 2000;
+      onProgress?.(
+        `사용 가능한 모델(${modelName})로 자동 전환하여 분석 중입니다 (${attempt + 1}/${candidateModels.length})...`
+      );
+      await new Promise((resolve) => setTimeout(resolve, waitMs));
+    } else {
+      onProgress?.(`${modelName} 모델로 PDF 보고서 분석 중...`);
+    }
+
+    const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${modelName}:generateContent?key=${encodeURIComponent(
+      apiKey.trim()
+    )}`;
+
+    const res = await fetch(endpoint, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: requestPayload,
+    });
+
+    if (res.ok) {
+      response = res;
+      break;
+    }
+
+    lastStatus = res.status;
+    lastErrorText = await res.text().catch(() => '');
+
+    // 인증/잘못된 요청(400/403)은 재시도하지 않고 즉시 중단
+    if (res.status === 400 || res.status === 403) {
       throw new Error(
-        `Gemini API 인증 또는 요청 오류 (HTTP ${response.status}). API 키가 올바른지 확인해 주세요.`
+        `Gemini API 인증 또는 요청 오류 (HTTP ${res.status}). API 키가 올바른지 확인해 주세요.`
+      );
+    }
+
+    // 503/429/500/404 외의 오류인 경우 루프 종료
+    if (
+      res.status !== 503 &&
+      res.status !== 429 &&
+      res.status !== 500 &&
+      res.status !== 404
+    ) {
+      break;
+    }
+  }
+
+  if (!response) {
+    if (lastStatus === 503) {
+      throw new Error(
+        '현재 Google Gemini API 서버에 일시적으로 요청이 몰려 지연되고 있습니다(503). 잠시 후 다시 [PDF 분석] 버튼을 눌러주시거나, [수치 직접 입력] 탭을 이용해 주세요.'
       );
     }
     throw new Error(
-      `Gemini API 호출 실패 (HTTP ${response.status}): ${errBody.slice(0, 200)}`
+      `Gemini API 호출 실패 (HTTP ${lastStatus}): ${lastErrorText.slice(0, 200)}`
     );
   }
 
