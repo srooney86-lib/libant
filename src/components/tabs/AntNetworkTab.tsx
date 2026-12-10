@@ -7,8 +7,11 @@ import {
   EyeOff,
   Compass,
   Link2Off,
-  Move,
   RotateCcw,
+  ZoomIn,
+  ZoomOut,
+  Download,
+  Image as ImageIcon,
 } from 'lucide-react';
 import { AntEdge, AntNode, ReportData, UniversityDataset } from '../../types/libant';
 import { BOTTLENECK_META } from '../../utils/antEngine';
@@ -27,31 +30,34 @@ interface Point {
   y: number;
 }
 
-/** 확장된 SVG 캔버스 크기 (요소 간 충분한 여백 확보) */
-const CANVAS_W = 1120;
-const CANVAS_H = 640;
-const HUMAN_RADIUS = 48;
-const NONHUMAN_HALF_W = 72;
-const NONHUMAN_HALF_H = 34;
+/** 확장된 SVG 캔버스 크기 및 가독성 강화된 노드 치수 */
+const CANVAS_W = 1160;
+const CANVAS_H = 680;
+const HUMAN_RADIUS = 54;
+const NONHUMAN_HALF_W = 82;
+const NONHUMAN_HALF_H = 38;
+const MIN_ZOOM = 0.6;
+const MAX_ZOOM = 2.2;
 
 /**
- * 기존 좌표(920×520 기준 또는 AI 생성 좌표)를 확장된 1120×640 캔버스로 매핑하고,
+ * 기존 좌표(920×520 기준 또는 AI 생성 좌표)를 확장된 1160×680 캔버스로 매핑하고,
  * 노드 간 최소 거리를 보장하는 반복 충돌 해소(Repulsion)를 적용합니다.
  */
 function computeInitialPositions(nodes: AntNode[]): Record<string, Point> {
   const positions: Record<string, Point> = {};
 
   for (const node of nodes) {
-    // 기존 920×520 좌표계를 여백 있는 1120×640 좌표계로 균등 확장
-    const scaledX = 95 + (Math.min(Math.max(node.x, 40), 880) / 920) * (CANVAS_W - 190);
-    const scaledY = 85 + (Math.min(Math.max(node.y, 40), 480) / 520) * (CANVAS_H - 170);
+    const scaledX =
+      105 + (Math.min(Math.max(node.x, 40), 880) / 920) * (CANVAS_W - 210);
+    const scaledY =
+      95 + (Math.min(Math.max(node.y, 40), 480) / 520) * (CANVAS_H - 190);
     positions[node.id] = { x: scaledX, y: scaledY };
   }
 
   // 노드끼리 너무 가까운 경우 밀어내어 겹침 방지
   const ids = nodes.map((n) => n.id);
-  const minDistX = 185;
-  const minDistY = 128;
+  const minDistX = 205;
+  const minDistY = 142;
 
   for (let iter = 0; iter < 30; iter += 1) {
     let moved = false;
@@ -67,10 +73,10 @@ function computeInitialPositions(nodes: AntNode[]): Record<string, Point> {
         if (absDx < minDistX && absDy < minDistY) {
           const pushX = (minDistX - absDx) * 0.25 * (dx >= 0 ? 1 : -1 || 1);
           const pushY = (minDistY - absDy) * 0.25 * (dy >= 0 ? 1 : -1 || 1);
-          a.x = clamp(a.x - pushX, 90, CANVAS_W - 90);
-          b.x = clamp(b.x + pushX, 90, CANVAS_W - 90);
-          a.y = clamp(a.y - pushY, 75, CANVAS_H - 75);
-          b.y = clamp(b.y + pushY, 75, CANVAS_H - 75);
+          a.x = clamp(a.x - pushX, 98, CANVAS_W - 98);
+          b.x = clamp(b.x + pushX, 98, CANVAS_W - 98);
+          a.y = clamp(a.y - pushY, 82, CANVAS_H - 82);
+          b.y = clamp(b.y + pushY, 82, CANVAS_H - 82);
           moved = true;
         }
       }
@@ -97,7 +103,6 @@ function getNodeBorderOffset(node: AntNode, dx: number, dy: number): number {
     return HUMAN_RADIUS + 6;
   }
 
-  // 둥근 사각형 경계와의 교점 거리 계산
   const tx = Math.abs(ux) > 0.001 ? NONHUMAN_HALF_W / Math.abs(ux) : Infinity;
   const ty = Math.abs(uy) > 0.001 ? NONHUMAN_HALF_H / Math.abs(uy) : Infinity;
   return Math.min(tx, ty) + 7;
@@ -125,11 +130,18 @@ function pointToSegmentDistance(
 }
 
 /**
+ * 파일명에 사용할 수 없는 특수문자를 안전하게 치환합니다.
+ */
+function sanitizeFilename(raw: string): string {
+  return raw.replace(/[\\/:*?"<>|\s]+/g, '_').replace(/_+/g, '_').slice(0, 60);
+}
+
+/**
  * 탭 1: ANT 네트워크 & 사각지대 맵
- * - SVG 기반 인터랙티브 노드-링크 다이어그램 (자동 비겹침 + 곡선 우회 + 클릭 앤 드래그)
- *   · 인간 행위자: 원형 / 비인간 행위자: 둥근 사각형
- *   · 강한 연결: 초록 실선(#059669) / 단절: 빨간 점선(#DC2626) + 경고 아이콘 / 약한 연결: 앰버(#D97706)
- *   · 소외된 행위자: 흐린 회색 노드
+ * - SVG 기반 인터랙티브 노드-링크 다이어그램
+ *   · 자동 비겹침 배치 + 중간 노드 우회 베지어 곡선 + 라벨 배지 충돌 회피
+ *   · 노드 클릭 앤 드래그 이동 + 확대/축소(Zoom) & 배경 드래그 이동(Pan)
+ *   · 문서화용 고해상도 PNG(2x) 및 벡터 SVG 내려받기 지원
  * - 우측 사이드 패널: 클릭한 노드/엣지의 ANT 해석 & 현장 사각지대 질문
  * - 하단: 보고서 사각지대(Blind Spot) 진단 카드 3종
  */
@@ -139,6 +151,12 @@ export const AntNetworkTab: React.FC<AntNetworkTabProps> = ({ dataset, report })
     computeInitialPositions(report.antNodes)
   );
   const [draggingNodeId, setDraggingNodeId] = useState<string | null>(null);
+
+  // 확대/축소(Zoom) 및 캔버스 팬(Pan) 상태
+  const [zoom, setZoom] = useState<number>(1);
+  const [pan, setPan] = useState<Point>({ x: 0, y: 0 });
+  const [isPanning, setIsPanning] = useState<boolean>(false);
+  const [isExporting, setIsExporting] = useState<boolean>(false);
 
   const svgRef = useRef<SVGSVGElement | null>(null);
   const dragInfoRef = useRef<{
@@ -150,12 +168,21 @@ export const AntNetworkTab: React.FC<AntNetworkTabProps> = ({ dataset, report })
     origY: number;
     moved: boolean;
   } | null>(null);
+  const panInfoRef = useRef<{
+    startClientX: number;
+    startClientY: number;
+    origPanX: number;
+    origPanY: number;
+  } | null>(null);
 
-  // 대학이나 연도가 바뀔 때 노드 위치 초기화 및 대표 단절 엣지 자동 선택
+  // 대학이나 연도가 바뀔 때 노드 위치·줌·팬 초기화 및 대표 단절 엣지 자동 선택
   useEffect(() => {
     setNodePositions(computeInitialPositions(report.antNodes));
     setDraggingNodeId(null);
+    setZoom(1);
+    setPan({ x: 0, y: 0 });
     dragInfoRef.current = null;
+    panInfoRef.current = null;
 
     const firstBrokenEdge = report.antEdges.find((e) => e.status === 'broken');
     if (firstBrokenEdge) {
@@ -174,7 +201,13 @@ export const AntNetworkTab: React.FC<AntNetworkTabProps> = ({ dataset, report })
     }
   }, [dataset.id, report.year, report.antEdges, report.antNodes]);
 
-  /** 브라우저 화면 좌표를 SVG viewBox 내부 좌표로 변환 */
+  // 현재 줌·팬에 따른 동적 SVG viewBox 계산 (벡터 선명도 100% 유지)
+  const viewBoxW = CANVAS_W / zoom;
+  const viewBoxH = CANVAS_H / zoom;
+  const viewBoxX = (CANVAS_W - viewBoxW) / 2 - pan.x;
+  const viewBoxY = (CANVAS_H - viewBoxH) / 2 - pan.y;
+
+  /** 브라우저 화면 좌표를 현재 viewBox가 반영된 SVG 내부 좌표로 변환 */
   const clientToSvgPoint = (clientX: number, clientY: number): Point | null => {
     const svg = svgRef.current;
     if (!svg) return null;
@@ -187,7 +220,20 @@ export const AntNetworkTab: React.FC<AntNetworkTabProps> = ({ dataset, report })
     return { x: transformed.x, y: transformed.y };
   };
 
-  /** 노드 포인터 다운(드래그 시작) */
+  /** 줌 배율 조절 */
+  const handleZoomChange = (delta: number) => {
+    setZoom((prev) => Number(clamp(prev + delta, MIN_ZOOM, MAX_ZOOM).toFixed(2)));
+  };
+
+  /** Ctrl + 마우스 휠로 확대/축소 지원 */
+  const handleWheelZoom = (e: React.WheelEvent<SVGSVGElement>) => {
+    if (!e.ctrlKey && !e.metaKey) return;
+    e.preventDefault();
+    const delta = e.deltaY < 0 ? 0.15 : -0.15;
+    handleZoomChange(delta);
+  };
+
+  /** 노드 포인터 다운(노드 드래그 시작) */
   const handleNodePointerDown = (
     e: React.PointerEvent<SVGGElement>,
     node: AntNode
@@ -210,49 +256,222 @@ export const AntNetworkTab: React.FC<AntNetworkTabProps> = ({ dataset, report })
     (e.currentTarget as Element).setPointerCapture?.(e.pointerId);
   };
 
-  /** SVG 포인터 이동(노드 위치 실시간 업데이트) */
+  /** 캔버스 빈 배경 포인터 다운(캔버스 패닝 시작) */
+  const handleCanvasPointerDown = (e: React.PointerEvent<SVGSVGElement>) => {
+    if (dragInfoRef.current) return;
+    panInfoRef.current = {
+      startClientX: e.clientX,
+      startClientY: e.clientY,
+      origPanX: pan.x,
+      origPanY: pan.y,
+    };
+    setIsPanning(true);
+  };
+
+  /** SVG 포인터 이동(노드 드래그 또는 캔버스 팬) */
   const handleSvgPointerMove = (e: React.PointerEvent<SVGSVGElement>) => {
     const info = dragInfoRef.current;
-    if (!info) return;
+    if (info) {
+      const svgPt = clientToSvgPoint(e.clientX, e.clientY);
+      if (!svgPt) return;
 
-    const svgPt = clientToSvgPoint(e.clientX, e.clientY);
-    if (!svgPt) return;
+      const dx = svgPt.x - info.startSvgX;
+      const dy = svgPt.y - info.startSvgY;
+      if (!info.moved && Math.hypot(dx, dy) > 4) {
+        info.moved = true;
+      }
 
-    const dx = svgPt.x - info.startSvgX;
-    const dy = svgPt.y - info.startSvgY;
-    if (!info.moved && Math.hypot(dx, dy) > 4) {
-      info.moved = true;
+      if (info.moved) {
+        const nextX = clamp(info.origX + dx, 92, CANVAS_W - 92);
+        const nextY = clamp(info.origY + dy, 74, CANVAS_H - 74);
+        setNodePositions((prev) => ({
+          ...prev,
+          [info.nodeId]: { x: nextX, y: nextY },
+        }));
+      }
+      return;
     }
 
-    if (info.moved) {
-      const nextX = clamp(info.origX + dx, 84, CANVAS_W - 84);
-      const nextY = clamp(info.origY + dy, 66, CANVAS_H - 66);
-      setNodePositions((prev) => ({
-        ...prev,
-        [info.nodeId]: { x: nextX, y: nextY },
-      }));
+    const panInfo = panInfoRef.current;
+    if (panInfo && svgRef.current) {
+      const rect = svgRef.current.getBoundingClientRect();
+      const scaleX = viewBoxW / Math.max(rect.width, 1);
+      const scaleY = viewBoxH / Math.max(rect.height, 1);
+      const dx = (e.clientX - panInfo.startClientX) * scaleX;
+      const dy = (e.clientY - panInfo.startClientY) * scaleY;
+      setPan({
+        x: clamp(panInfo.origPanX + dx, -450, 450),
+        y: clamp(panInfo.origPanY + dy, -300, 300),
+      });
     }
   };
 
-  /** 포인터 업/취소(드래그 종료 또는 단순 클릭 선택 처리) */
+  /** 포인터 업/취소(드래그/팬 종료 또는 단순 클릭 선택 처리) */
   const handleSvgPointerUp = () => {
     const info = dragInfoRef.current;
-    if (!info) return;
-
-    if (!info.moved) {
-      const clickedNode = report.antNodes.find((n) => n.id === info.nodeId);
-      if (clickedNode) {
-        setSelected({ kind: 'node', item: clickedNode });
+    if (info) {
+      if (!info.moved) {
+        const clickedNode = report.antNodes.find((n) => n.id === info.nodeId);
+        if (clickedNode) {
+          setSelected({ kind: 'node', item: clickedNode });
+        }
       }
+      dragInfoRef.current = null;
+      setDraggingNodeId(null);
     }
 
-    dragInfoRef.current = null;
-    setDraggingNodeId(null);
+    if (panInfoRef.current) {
+      panInfoRef.current = null;
+      setIsPanning(false);
+    }
   };
 
-  /** 노드 배치를 초기 비겹침 상태로 복원 */
+  /** 노드 배치 및 줌·팬을 초기 상태로 복원 */
   const handleResetLayout = () => {
     setNodePositions(computeInitialPositions(report.antNodes));
+    setZoom(1);
+    setPan({ x: 0, y: 0 });
+  };
+
+  /**
+   * 문서화용 내보내기 SVG 문자열을 생성합니다.
+   * - 현재 화면이 확대/이동되어 있더라도 전체 다이어그램(0 0 CANVAS_W CANVAS_H)을
+   *   깨끗한 흰 배경 + 상단 제목 헤더와 함께 직렬화합니다.
+   */
+  const buildExportSvgString = (): string | null => {
+    const svgEl = svgRef.current;
+    if (!svgEl) return null;
+
+    const clone = svgEl.cloneNode(true) as SVGSVGElement;
+    const headerHeight = 56;
+    const totalHeight = CANVAS_H + headerHeight;
+
+    clone.setAttribute('xmlns', 'http://www.w3.org/2000/svg');
+    clone.setAttribute('width', String(CANVAS_W));
+    clone.setAttribute('height', String(totalHeight));
+    clone.setAttribute('viewBox', `0 0 ${CANVAS_W} ${totalHeight}`);
+    clone.removeAttribute('class');
+    clone.setAttribute(
+      'style',
+      'font-family: "Pretendard", "Malgun Gothic", -apple-system, sans-serif; background: #ffffff;'
+    );
+
+    // 기존 콘텐츠를 headerHeight만큼 아래로 이동하는 래퍼 생성
+    const wrapperG = document.createElementNS('http://www.w3.org/2000/svg', 'g');
+    wrapperG.setAttribute('transform', `translate(0, ${headerHeight})`);
+
+    const existingChildren = Array.from(clone.childNodes);
+    for (const child of existingChildren) {
+      if (child.nodeName.toLowerCase() === 'defs') continue;
+      wrapperG.appendChild(child);
+    }
+
+    // 흰색 전체 배경
+    const bgRect = document.createElementNS('http://www.w3.org/2000/svg', 'rect');
+    bgRect.setAttribute('x', '0');
+    bgRect.setAttribute('y', '0');
+    bgRect.setAttribute('width', String(CANVAS_W));
+    bgRect.setAttribute('height', String(totalHeight));
+    bgRect.setAttribute('fill', '#FFFFFF');
+
+    // 문서화용 상단 제목 텍스트
+    const titleText = document.createElementNS('http://www.w3.org/2000/svg', 'text');
+    titleText.setAttribute('x', '28');
+    titleText.setAttribute('y', '34');
+    titleText.setAttribute('font-size', '18');
+    titleText.setAttribute('font-weight', '800');
+    titleText.setAttribute('fill', '#1E3A8A');
+    titleText.textContent = `[LibANT] ${dataset.universityName} · ${report.year}년 ANT 행위자-네트워크 구조도`;
+
+    const subTitleText = document.createElementNS('http://www.w3.org/2000/svg', 'text');
+    subTitleText.setAttribute('x', String(CANVAS_W - 28));
+    subTitleText.setAttribute('y', '34');
+    subTitleText.setAttribute('text-anchor', 'end');
+    subTitleText.setAttribute('font-size', '12');
+    subTitleText.setAttribute('font-weight', '600');
+    subTitleText.setAttribute('fill', '#64748B');
+    subTitleText.textContent = `핵심 병목: ${BOTTLENECK_META[dataset.primaryBottleneck].label} | 종합 달성률 ${report.overallRate.toFixed(1)}%`;
+
+    clone.appendChild(bgRect);
+    clone.appendChild(titleText);
+    clone.appendChild(subTitleText);
+    clone.appendChild(wrapperG);
+
+    const serializer = new XMLSerializer();
+    return serializer.serializeToString(clone);
+  };
+
+  /** 벡터 SVG 파일 다운로드 */
+  const handleDownloadSvg = () => {
+    const svgStr = buildExportSvgString();
+    if (!svgStr) return;
+    const blob = new Blob([svgStr], { type: 'image/svg+xml;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = `LibANT_${sanitizeFilename(dataset.universityName)}_${report.year}년_ANT맵.svg`;
+    document.body.appendChild(link);
+    link.click();
+    document.body.removeChild(link);
+    URL.revokeObjectURL(url);
+  };
+
+  /** 보고서·PPT 문서화용 고해상도(2x) PNG 파일 다운로드 */
+  const handleDownloadPng = () => {
+    const svgStr = buildExportSvgString();
+    if (!svgStr) return;
+
+    setIsExporting(true);
+    const scale = 2; // 2배 고해상도 출력 (한글/워드/PPT 삽입 시 선명함 유지)
+    const headerHeight = 56;
+    const totalHeight = CANVAS_H + headerHeight;
+
+    const svgBlob = new Blob([svgStr], { type: 'image/svg+xml;charset=utf-8' });
+    const url = URL.createObjectURL(svgBlob);
+    const img = new Image();
+
+    img.onload = () => {
+      try {
+        const canvas = document.createElement('canvas');
+        canvas.width = CANVAS_W * scale;
+        canvas.height = totalHeight * scale;
+        const ctx = canvas.getContext('2d');
+        if (!ctx) {
+          throw new Error('Canvas 2D 컨텍스트를 생성하지 못했습니다.');
+        }
+        ctx.fillStyle = '#FFFFFF';
+        ctx.fillRect(0, 0, canvas.width, canvas.height);
+        ctx.scale(scale, scale);
+        ctx.drawImage(img, 0, 0, CANVAS_W, totalHeight);
+
+        canvas.toBlob((pngBlob) => {
+          if (pngBlob) {
+            const pngUrl = URL.createObjectURL(pngBlob);
+            const link = document.createElement('a');
+            link.href = pngUrl;
+            link.download = `LibANT_${sanitizeFilename(dataset.universityName)}_${report.year}년_ANT맵.png`;
+            document.body.appendChild(link);
+            link.click();
+            document.body.removeChild(link);
+            URL.revokeObjectURL(pngUrl);
+          }
+          setIsExporting(false);
+        }, 'image/png');
+      } catch {
+        window.alert('PNG 이미지 생성 중 오류가 발생했습니다. SVG 저장을 이용해 주세요.');
+        setIsExporting(false);
+      } finally {
+        URL.revokeObjectURL(url);
+      }
+    };
+
+    img.onerror = () => {
+      URL.revokeObjectURL(url);
+      window.alert('PNG 이미지 변환에 실패했습니다. SVG 저장을 이용해 주세요.');
+      setIsExporting(false);
+    };
+
+    img.src = url;
   };
 
   const nodeMap = useMemo(
@@ -274,7 +493,6 @@ export const AntNetworkTab: React.FC<AntNetworkTabProps> = ({ dataset, report })
       displayLabel: string;
     }> = [];
 
-    // 이미 배치된 라벨 배지 박스 목록 (라벨끼리 겹침 방지용)
     const placedLabels: Array<{ x: number; y: number; w: number; h: number }> = [];
 
     for (const edge of report.antEdges) {
@@ -296,23 +514,20 @@ export const AntNetworkTab: React.FC<AntNetworkTabProps> = ({ dataset, report })
         if (other.id === source.id || other.id === target.id) return false;
         const pOther = nodePositions[other.id] ?? { x: other.x, y: other.y };
         const { distance, t } = pointToSegmentDistance(pOther, pSrc, pTgt);
-        return t > 0.12 && t < 0.88 && distance < 78;
+        return t > 0.12 && t < 0.88 && distance < 86;
       });
 
-      // 반대 방향 엣지가 함께 존재하는지 확인
       const hasReverse = report.antEdges.some(
         (e) => e.source === edge.target && e.target === edge.source
       );
 
       let curveOffset = 0;
       if (blockingNodes.length > 0) {
-        // 위/아래(±수직 방향) 중 다른 노드들과 더 멀리 떨어지는 쪽으로 아치형 우회
         const midBase = { x: (pSrc.x + pTgt.x) / 2, y: (pSrc.y + pTgt.y) / 2 };
-        const candPos = { x: midBase.x + nx * 118, y: midBase.y + ny * 118 };
-        const candNeg = { x: midBase.x - nx * 118, y: midBase.y - ny * 118 };
+        const candPos = { x: midBase.x + nx * 130, y: midBase.y + ny * 130 };
+        const candNeg = { x: midBase.x - nx * 130, y: midBase.y - ny * 130 };
 
         const scoreSide = (pt: Point) => {
-          // 캔버스 밖으로 너무 나가면 패널티
           const outPenalty =
             pt.x < 60 || pt.x > CANVAS_W - 60 || pt.y < 40 || pt.y > CANVAS_H - 40
               ? -500
@@ -326,12 +541,12 @@ export const AntNetworkTab: React.FC<AntNetworkTabProps> = ({ dataset, report })
           return minNodeDist + outPenalty;
         };
 
-        curveOffset = scoreSide(candPos) >= scoreSide(candNeg) ? 120 : -120;
+        curveOffset = scoreSide(candPos) >= scoreSide(candNeg) ? 132 : -132;
       } else if (hasReverse) {
-        curveOffset = 46;
+        curveOffset = 52;
       }
 
-      // 2) 제어점(Control Point) 및 시작/끝 경계점 계산
+      // 2) 제어점 및 경계 교점 계산
       const ctrlX = (pSrc.x + pTgt.x) / 2 + nx * curveOffset;
       const ctrlY = (pSrc.y + pTgt.y) / 2 + ny * curveOffset;
 
@@ -354,21 +569,21 @@ export const AntNetworkTab: React.FC<AntNetworkTabProps> = ({ dataset, report })
           ? `M ${x1} ${y1} Q ${ctrlX} ${ctrlY} ${x2} ${y2}`
           : `M ${x1} ${y1} L ${x2} ${y2}`;
 
-      // 3) 베지어 곡선 중앙점(t = 0.5)에 라벨 배지 배치
+      // 3) 베지어 곡선 중앙점(t = 0.5)에 가독성 강화된 라벨 배지 배치
       let labelX =
         curveOffset !== 0 ? 0.25 * x1 + 0.5 * ctrlX + 0.25 * x2 : (x1 + x2) / 2;
       let labelY =
         curveOffset !== 0 ? 0.25 * y1 + 0.5 * ctrlY + 0.25 * y2 : (y1 + y2) / 2;
 
       const displayLabel =
-        edge.label.length > 13 ? `${edge.label.slice(0, 12)}…` : edge.label;
+        edge.label.length > 14 ? `${edge.label.slice(0, 13)}…` : edge.label;
       const badgeWidth = Math.max(
-        96,
-        Math.min(138, displayLabel.length * 8.5 + (edge.status === 'broken' ? 32 : 20))
+        112,
+        Math.min(164, displayLabel.length * 9.8 + (edge.status === 'broken' ? 36 : 24))
       );
-      const badgeHeight = 24;
+      const badgeHeight = 28;
 
-      // 4) 다른 라벨 배지 또는 노드와 겹치면 수직 오프셋으로 살짝 회피
+      // 4) 다른 라벨 배지 또는 노드와 겹치면 수직 오프셋으로 회피
       for (let step = 0; step < 6; step += 1) {
         const collidesLabel = placedLabels.some(
           (pl) =>
@@ -387,8 +602,8 @@ export const AntNetworkTab: React.FC<AntNetworkTabProps> = ({ dataset, report })
 
         if (!collidesLabel && !collidesNode) break;
         const dir = step % 2 === 0 ? -1 : 1;
-        const mag = Math.floor(step / 2 + 1) * 28;
-        labelY = clamp(labelY + dir * mag, 26, CANVAS_H - 26);
+        const mag = Math.floor(step / 2 + 1) * 32;
+        labelY = clamp(labelY + dir * mag, 28, CANVAS_H - 28);
       }
 
       placedLabels.push({ x: labelX, y: labelY, w: badgeWidth, h: badgeHeight });
@@ -410,10 +625,10 @@ export const AntNetworkTab: React.FC<AntNetworkTabProps> = ({ dataset, report })
       return {
         fill: '#F1F5F9',
         stroke: isSelected ? '#1E3A8A' : '#94A3B8',
-        text: '#475569',
+        text: '#334155',
         subText: '#64748B',
-        opacity: 0.88,
-        dash: '4 3',
+        opacity: 0.9,
+        dash: '5 3',
       };
     }
     if (node.status === 'warning') {
@@ -442,7 +657,7 @@ export const AntNetworkTab: React.FC<AntNetworkTabProps> = ({ dataset, report })
       return {
         stroke: '#DC2626',
         dash: '7 5',
-        width: 2.6,
+        width: 2.8,
         badgeBg: '#FEE2E2',
         badgeBorder: '#DC2626',
         badgeText: '#991B1B',
@@ -452,7 +667,7 @@ export const AntNetworkTab: React.FC<AntNetworkTabProps> = ({ dataset, report })
       return {
         stroke: '#D97706',
         dash: '4 4',
-        width: 2.2,
+        width: 2.4,
         badgeBg: '#FEF3C7',
         badgeBorder: '#D97706',
         badgeText: '#92400E',
@@ -461,7 +676,7 @@ export const AntNetworkTab: React.FC<AntNetworkTabProps> = ({ dataset, report })
     return {
       stroke: '#059669',
       dash: undefined,
-      width: 2.2,
+      width: 2.4,
       badgeBg: '#ECFDF5',
       badgeBorder: '#059669',
       badgeText: '#065F46',
@@ -524,36 +739,93 @@ export const AntNetworkTab: React.FC<AntNetworkTabProps> = ({ dataset, report })
                 행위자-네트워크(ANT) 번역 및 단절 구조도 ({report.year}년)
               </h2>
               <p className="text-xs text-slate-500">
-                노드를 <strong>클릭 앤 드래그</strong>하여 위치를 자유롭게 조절하고, 클릭하여 우측 ANT 해석을 확인하세요.
+                노드 드래그 이동 · 빈 공간 드래그 화면 이동 · <kbd className="rounded bg-slate-100 px-1 py-0.5 text-[10px]">Ctrl+휠</kbd> 확대/축소
               </p>
             </div>
-            <div className="flex items-center gap-2">
-              <div className="inline-flex items-center gap-1 rounded-full bg-blue-50 px-2.5 py-1 text-[11px] font-medium text-[#1E3A8A]">
-                <Move className="h-3.5 w-3.5" />
-                <span>드래그 이동 · 클릭 탐색</span>
+
+            {/* 확대/축소 + 위치 초기화 + PNG/SVG 문서화 내려받기 툴바 */}
+            <div className="flex flex-wrap items-center gap-1.5">
+              {/* 줌 컨트롤 */}
+              <div className="inline-flex items-center rounded-lg border border-slate-200 bg-slate-50 p-0.5">
+                <button
+                  type="button"
+                  onClick={() => handleZoomChange(-0.2)}
+                  disabled={zoom <= MIN_ZOOM}
+                  title="축소"
+                  className="rounded-md p-1.5 text-slate-600 transition hover:bg-white hover:text-slate-900 disabled:opacity-40"
+                >
+                  <ZoomOut className="h-3.5 w-3.5" />
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setZoom(1);
+                    setPan({ x: 0, y: 0 });
+                  }}
+                  title="100% 배율로 복원"
+                  className="min-w-[46px] px-1.5 text-center text-[11px] font-bold text-slate-700 hover:text-[#1E3A8A]"
+                >
+                  {Math.round(zoom * 100)}%
+                </button>
+                <button
+                  type="button"
+                  onClick={() => handleZoomChange(0.2)}
+                  disabled={zoom >= MAX_ZOOM}
+                  title="확대"
+                  className="rounded-md p-1.5 text-slate-600 transition hover:bg-white hover:text-slate-900 disabled:opacity-40"
+                >
+                  <ZoomIn className="h-3.5 w-3.5" />
+                </button>
               </div>
+
+              {/* 위치 초기화 */}
               <button
                 type="button"
                 onClick={handleResetLayout}
-                title="노드 위치를 초기 자동 배치로 되돌립니다"
-                className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-2.5 py-1 text-[11px] font-semibold text-slate-600 transition hover:bg-slate-50 hover:text-slate-900"
+                title="노드 위치와 확대 배율을 초기화합니다"
+                className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-[11px] font-semibold text-slate-600 transition hover:bg-slate-50 hover:text-slate-900"
               >
-                <RotateCcw className="h-3 w-3" />
-                <span>위치 초기화</span>
+                <RotateCcw className="h-3.5 w-3.5" />
+                <span>초기화</span>
+              </button>
+
+              {/* 고해상도 PNG 저장 (한글/워드/PPT 문서화용) */}
+              <button
+                type="button"
+                onClick={handleDownloadPng}
+                disabled={isExporting}
+                title="고해상도 PNG 이미지(2x)로 내려받기"
+                className="inline-flex items-center gap-1 rounded-lg bg-[#1E3A8A] px-2.5 py-1.5 text-[11px] font-semibold text-white shadow-xs transition hover:bg-blue-900 disabled:opacity-50"
+              >
+                <ImageIcon className="h-3.5 w-3.5" />
+                <span>{isExporting ? '생성 중...' : 'PNG 저장'}</span>
+              </button>
+
+              {/* 벡터 SVG 저장 */}
+              <button
+                type="button"
+                onClick={handleDownloadSvg}
+                title="확대해도 깨지지 않는 벡터 SVG 파일로 내려받기"
+                className="inline-flex items-center gap-1 rounded-lg border border-[#1E3A8A]/30 bg-blue-50/70 px-2.5 py-1.5 text-[11px] font-semibold text-[#1E3A8A] transition hover:bg-blue-100"
+              >
+                <Download className="h-3.5 w-3.5" />
+                <span>SVG</span>
               </button>
             </div>
           </div>
 
           {/* SVG 캔버스 */}
-          <div className="relative overflow-x-auto bg-slate-50/60 p-3">
+          <div className="relative overflow-hidden bg-slate-50/60 p-3">
             <svg
               ref={svgRef}
-              viewBox={`0 0 ${CANVAS_W} ${CANVAS_H}`}
+              viewBox={`${viewBoxX} ${viewBoxY} ${viewBoxW} ${viewBoxH}`}
+              onPointerDown={handleCanvasPointerDown}
               onPointerMove={handleSvgPointerMove}
               onPointerUp={handleSvgPointerUp}
               onPointerCancel={handleSvgPointerUp}
-              className={`mx-auto h-auto w-full min-w-[740px] touch-none select-none ${
-                draggingNodeId ? 'cursor-grabbing' : ''
+              onWheel={handleWheelZoom}
+              className={`mx-auto h-auto w-full min-h-[460px] touch-none select-none ${
+                draggingNodeId || isPanning ? 'cursor-grabbing' : 'cursor-grab'
               }`}
               role="img"
               aria-label="대학도서관 ANT 행위자-네트워크 다이어그램"
@@ -562,15 +834,15 @@ export const AntNetworkTab: React.FC<AntNetworkTabProps> = ({ dataset, report })
                 {/* 은은한 컨설팅 그리드 배경 */}
                 <pattern
                   id="ant-grid"
-                  width="28"
-                  height="28"
+                  width="32"
+                  height="32"
                   patternUnits="userSpaceOnUse"
                 >
                   <path
-                    d="M 28 0 L 0 0 0 28"
+                    d="M 32 0 L 0 0 0 32"
                     fill="none"
                     stroke="#E2E8F0"
-                    strokeWidth="0.7"
+                    strokeWidth="0.8"
                   />
                 </pattern>
                 <marker
@@ -578,8 +850,8 @@ export const AntNetworkTab: React.FC<AntNetworkTabProps> = ({ dataset, report })
                   viewBox="0 0 10 10"
                   refX="8"
                   refY="5"
-                  markerWidth="6"
-                  markerHeight="6"
+                  markerWidth="6.5"
+                  markerHeight="6.5"
                   orient="auto-start-reverse"
                 >
                   <path d="M 0 1 L 10 5 L 0 9 z" fill="#059669" />
@@ -589,8 +861,8 @@ export const AntNetworkTab: React.FC<AntNetworkTabProps> = ({ dataset, report })
                   viewBox="0 0 10 10"
                   refX="8"
                   refY="5"
-                  markerWidth="6"
-                  markerHeight="6"
+                  markerWidth="6.5"
+                  markerHeight="6.5"
                   orient="auto-start-reverse"
                 >
                   <path d="M 0 1 L 10 5 L 0 9 z" fill="#DC2626" />
@@ -600,8 +872,8 @@ export const AntNetworkTab: React.FC<AntNetworkTabProps> = ({ dataset, report })
                   viewBox="0 0 10 10"
                   refX="8"
                   refY="5"
-                  markerWidth="6"
-                  markerHeight="6"
+                  markerWidth="6.5"
+                  markerHeight="6.5"
                   orient="auto-start-reverse"
                 >
                   <path d="M 0 1 L 10 5 L 0 9 z" fill="#D97706" />
@@ -611,8 +883,8 @@ export const AntNetworkTab: React.FC<AntNetworkTabProps> = ({ dataset, report })
                   viewBox="0 0 10 10"
                   refX="8"
                   refY="5"
-                  markerWidth="6"
-                  markerHeight="6"
+                  markerWidth="6.5"
+                  markerHeight="6.5"
                   orient="auto-start-reverse"
                 >
                   <path d="M 0 1 L 10 5 L 0 9 z" fill="#1E3A8A" />
@@ -638,22 +910,21 @@ export const AntNetworkTab: React.FC<AntNetworkTabProps> = ({ dataset, report })
                 return (
                   <g
                     key={`path-${edge.id}`}
+                    onPointerDown={(e) => e.stopPropagation()}
                     onClick={() => setSelected({ kind: 'edge', item: edge })}
                     className="cursor-pointer"
                   >
-                    {/* 클릭 영역 확대용 투명 히트패스 */}
                     <path
                       d={pathD}
                       fill="none"
                       stroke="transparent"
-                      strokeWidth={18}
+                      strokeWidth={20}
                     />
-                    {/* 실제 연결선 (직선 또는 노드 우회 베지어 곡선) */}
                     <path
                       d={pathD}
                       fill="none"
                       stroke={isSelected ? '#1E3A8A' : style.stroke}
-                      strokeWidth={isSelected ? 3.5 : style.width}
+                      strokeWidth={isSelected ? 3.8 : style.width}
                       strokeDasharray={style.dash}
                       markerEnd={markerId}
                     />
@@ -669,13 +940,12 @@ export const AntNetworkTab: React.FC<AntNetworkTabProps> = ({ dataset, report })
                 const isDragging = draggingNodeId === node.id;
                 const colors = getNodeColors(node, isSelected);
 
-                // 긴 텍스트가 원/사각형 테두리를 넘지 않도록 폰트 크기 자동 조절
                 const labelText =
                   node.label.length > 11 ? `${node.label.slice(0, 10)}…` : node.label;
-                const labelFontSize = labelText.length >= 8 ? 10.5 : 12;
+                const labelFontSize = labelText.length >= 8 ? 12 : 13.5;
                 const subText =
-                  node.subLabel.length > 13
-                    ? `${node.subLabel.slice(0, 12)}…`
+                  node.subLabel.length > 14
+                    ? `${node.subLabel.slice(0, 13)}…`
                     : node.subLabel;
 
                 return (
@@ -686,14 +956,13 @@ export const AntNetworkTab: React.FC<AntNetworkTabProps> = ({ dataset, report })
                     className={isDragging ? 'cursor-grabbing' : 'cursor-grab'}
                     opacity={colors.opacity}
                   >
-                    {/* 선택 또는 드래그 시 외곽 하이라이트 링 */}
                     {(isSelected || isDragging) &&
                       (node.actorType === 'human' ? (
                         <circle
                           r={HUMAN_RADIUS + 6}
                           fill="none"
                           stroke="#1E3A8A"
-                          strokeWidth={2.5}
+                          strokeWidth={2.8}
                           strokeOpacity={0.35}
                         />
                       ) : (
@@ -705,18 +974,17 @@ export const AntNetworkTab: React.FC<AntNetworkTabProps> = ({ dataset, report })
                           rx={18}
                           fill="none"
                           stroke="#1E3A8A"
-                          strokeWidth={2.5}
+                          strokeWidth={2.8}
                           strokeOpacity={0.35}
                         />
                       ))}
 
-                    {/* 본체 도형: 인간(원형) vs 비인간(둥근 사각형) */}
                     {node.actorType === 'human' ? (
                       <circle
                         r={HUMAN_RADIUS}
                         fill={colors.fill}
                         stroke={colors.stroke}
-                        strokeWidth={isSelected ? 3 : 2.2}
+                        strokeWidth={isSelected ? 3.2 : 2.4}
                         strokeDasharray={colors.dash}
                       />
                     ) : (
@@ -728,16 +996,16 @@ export const AntNetworkTab: React.FC<AntNetworkTabProps> = ({ dataset, report })
                         rx={14}
                         fill={colors.fill}
                         stroke={colors.stroke}
-                        strokeWidth={isSelected ? 3 : 2.2}
+                        strokeWidth={isSelected ? 3.2 : 2.4}
                         strokeDasharray={colors.dash}
                       />
                     )}
 
                     {/* 유형 소형 태그 */}
                     <text
-                      y={-17}
+                      y={-19}
                       textAnchor="middle"
-                      fontSize="9"
+                      fontSize="10"
                       fontWeight="600"
                       fill="#64748B"
                     >
@@ -746,7 +1014,7 @@ export const AntNetworkTab: React.FC<AntNetworkTabProps> = ({ dataset, report })
 
                     {/* 행위자 명칭 */}
                     <text
-                      y={2}
+                      y={3}
                       textAnchor="middle"
                       fontSize={labelFontSize}
                       fontWeight="800"
@@ -757,9 +1025,9 @@ export const AntNetworkTab: React.FC<AntNetworkTabProps> = ({ dataset, report })
 
                     {/* 핵심 요약 수치 */}
                     <text
-                      y={19}
+                      y={22}
                       textAnchor="middle"
-                      fontSize="9.5"
+                      fontSize="11"
                       fontWeight="600"
                       fill={colors.subText}
                     >
@@ -769,7 +1037,7 @@ export const AntNetworkTab: React.FC<AntNetworkTabProps> = ({ dataset, report })
                 );
               })}
 
-              {/* 3) 엣지 라벨 배지 레이어 (항상 최상단에 깔끔하게 표시, 비겹침 보정됨) */}
+              {/* 3) 엣지 라벨 배지 레이어 (최상단, 가독성 강화 & 비겹침 보정됨) */}
               {computedEdges.map(({ edge, labelX, labelY, badgeWidth, displayLabel }) => {
                 const style = getEdgeStyle(edge);
                 const isSelected =
@@ -780,26 +1048,27 @@ export const AntNetworkTab: React.FC<AntNetworkTabProps> = ({ dataset, report })
                   <g
                     key={`label-${edge.id}`}
                     transform={`translate(${labelX}, ${labelY})`}
+                    onPointerDown={(e) => e.stopPropagation()}
                     onClick={() => setSelected({ kind: 'edge', item: edge })}
                     className="cursor-pointer"
                   >
                     <rect
                       x={-halfW}
-                      y={-12}
+                      y={-14}
                       width={badgeWidth}
-                      height={24}
-                      rx={12}
+                      height={28}
+                      rx={14}
                       fill={isSelected ? '#1E3A8A' : style.badgeBg}
                       stroke={isSelected ? '#1E3A8A' : style.badgeBorder}
-                      strokeWidth={isSelected ? 1.8 : 1.1}
+                      strokeWidth={isSelected ? 2 : 1.2}
                     />
                     {edge.status === 'broken' && (
-                      <g transform={`translate(${-halfW + 12}, 0)`}>
-                        <circle r={7} fill="#DC2626" />
+                      <g transform={`translate(${-halfW + 14}, 0)`}>
+                        <circle r={8} fill="#DC2626" />
                         <text
                           textAnchor="middle"
-                          dy="3.5"
-                          fontSize="10"
+                          dy="4"
+                          fontSize="11"
                           fontWeight="800"
                           fill="#FFFFFF"
                         >
@@ -808,10 +1077,10 @@ export const AntNetworkTab: React.FC<AntNetworkTabProps> = ({ dataset, report })
                       </g>
                     )}
                     <text
-                      x={edge.status === 'broken' ? 7 : 0}
-                      y={3.5}
+                      x={edge.status === 'broken' ? 8 : 0}
+                      y={4}
                       textAnchor="middle"
-                      fontSize="10"
+                      fontSize="11.5"
                       fontWeight="700"
                       fill={isSelected ? '#FFFFFF' : style.badgeText}
                     >
